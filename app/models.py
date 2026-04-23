@@ -37,6 +37,26 @@ class UserProfile(BaseModel):
         example="full_time",
         description="Disponibilité (full_time, part_time, freelance)"
     )
+    current_stage: Optional[int] = Field(
+        None,
+        example=1,
+        description="User's current stage in the learning journey (1-5)"
+    )
+    isolation_score: Optional[float] = Field(
+        None,
+        example=0.33,
+        description="Measures disconnection from ecosystem (0.0=connected, 1.0=isolated)"
+    )
+    structural_embeddedness: Optional[float] = Field(
+        None,
+        example=0.65,
+        description="Measures social bridge safety through shared connections (0.0-1.0)"
+    )
+    epsilon_boost: Optional[float] = Field(
+        None,
+        example=0.10,
+        description="Boost applied by EcosystemHealthMonitor for psychological safety"
+    )
 
 
 class JobOpportunity(BaseModel):

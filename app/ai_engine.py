@@ -314,6 +314,88 @@ class EcosystemHealthMonitor:
         cumsum = np.cumsum(degrees)
         return (n + 1 - 2 * np.sum(cumsum) / cumsum[-1]) / n
 
+    def compute_isolation_score(self, user_id: str, graph: nx.Graph) -> float:
+        """
+        Compute isolation_score for a user based on weighted degree in interaction graph.
+        
+        Concept: Measures how disconnected a user is from the ecosystem based on
+        their weighted degree (accounts for frequency and recency of interactions).
+        
+        Formula (continuous decay):
+            weighted_degree = G.degree(node, weight='weight')
+            isolation_score = max(0.0, 1.0 - (weighted_degree / 3.0))
+        
+        Returns:
+            float: Isolation score between 0.0 (connected) and 1.0 (fully isolated)
+        """
+        if user_id not in graph:
+            return 1.0  # Isolated if not in graph
+        
+        # CRITICAL: Use weight parameter to account for interaction frequency/recency
+        weighted_degree = graph.degree(user_id, weight='weight')
+        isolation_score = max(0.0, 1.0 - (weighted_degree / 3.0))
+        
+        return isolation_score
+
+    def compute_structural_embeddedness(self, user_a: str, user_b: str, graph: nx.Graph) -> float:
+        """
+        Compute structural_embeddedness between two users measuring social bridge safety.
+        
+        Concept: Measures whether two users share social circles in the interaction graph.
+        If they have mutual connections, the pairing feels lower-stakes with implicit
+        accountability. Used as proxy for psychological safety.
+        
+        Formula: Blends two metrics (70% overlap coefficient, 30% Jaccard similarity)
+            common = |neighbours(A) ∩ neighbours(B)|
+            overlap = common / min(degree(A), degree(B))
+            jaccard = common / union(neighbours)
+            structural_embeddedness = (0.7 * overlap) + (0.3 * jaccard)
+        
+        Penalties:
+            1. Single-bridge penalty (if common == 1): multiply by 0.6
+            2. Past negative interaction penalty (if edge exists with psychological_safety < 0.4): multiply by 0.3
+        
+        Returns:
+            float: Embeddedness score between 0.0 and 1.0
+        """
+        # Edge case: return 0.0 if either user has no neighbours
+        if user_a not in graph or user_b not in graph:
+            return 0.0
+        
+        neighbors_a = set(graph.neighbors(user_a))
+        neighbors_b = set(graph.neighbors(user_b))
+        
+        if not neighbors_a or not neighbors_b:
+            return 0.0
+        
+        # Calculate common neighbours and coefficients
+        common = len(neighbors_a.intersection(neighbors_b))
+        
+        if common == 0:
+            return 0.0
+        
+        # Overlap coefficient (primary, 70% weight)
+        min_degree = min(len(neighbors_a), len(neighbors_b))
+        overlap = common / min_degree if min_degree > 0 else 0.0
+        
+        # Jaccard similarity (dampener, 30% weight)
+        union = len(neighbors_a.union(neighbors_b))
+        jaccard = common / union if union > 0 else 0.0
+        
+        # Blended score
+        structural_embeddedness = (0.7 * overlap) + (0.3 * jaccard)
+        
+        # Single-bridge penalty
+        if common == 1:
+            structural_embeddedness *= 0.6
+        
+        # Past negative interaction penalty
+        edge_data = graph.get_edge_data(user_a, user_b, default={})
+        if edge_data.get('psychological_safety', 1.0) < 0.4:
+            structural_embeddedness *= 0.3
+        
+        return max(0.0, min(1.0, structural_embeddedness))
+
 
 class HybridRecommendationEngine:
     """Main engine combining all recommendation approaches"""
@@ -323,47 +405,87 @@ class HybridRecommendationEngine:
         self.graph_engine = GraphAnalyticsEngine()
         self.health_monitor = EcosystemHealthMonitor(self.graph_engine)
 
+    def _get_epsilon_boost_from_db(self, user_id: str) -> Optional[float]:
+        """
+        Fetch epsilon_boost flag from MongoDB user profile.
+        
+        Returns:
+            float: epsilon_boost value (typically 0.0 or 0.10), or None if no flag set
+        """
+        try:
+            from app.database import _get_collection
+            users_coll = _get_collection("users")
+            user_doc = users_coll.find_one({"id": user_id})
+            if user_doc:
+                return user_doc.get("epsilon_boost", None)
+        except Exception:
+            # Gracefully handle DB errors - system continues without boost
+            pass
+        return None
+
     def calculate_compatibility(self, user1: UserProfile, user2: UserProfile,
                               interactions: List[Interaction] = None) -> CompatibilityScore:
-        """Calculate comprehensive compatibility score between two users"""
-
-        # Generate embeddings
-        emb1 = self.embedding_engine.generate_profile_embedding(user1)
-        emb2 = self.embedding_engine.generate_profile_embedding(user2)
-
-        # Semantic similarity
-        semantic_similarity = cosine_similarity([emb1], [emb2])[0][0]
-
-        # Skill complementarity
-        skill_complementarity = self._calculate_skill_complementarity(user1, user2)
-
-        # Interest overlap
-        interest_overlap = self._calculate_interest_overlap(user1, user2)
-
-        # Behavioral compatibility
-        behavioral_compatibility = self._calculate_behavioral_compatibility(user1, user2)
-
-        # Graph proximity
-        graph_proximity = 0.0
+        """
+        Calculate comprehensive bilateral compatibility score between two users.
+        
+        Computes S(user1→user2) and S(user2→user1), then averages them with a
+        symmetry penalty if the directional scores differ significantly.
+        
+        Implements stage-aware weighting based on user1.current_stage.
+        Applies epsilon_boost if user1 has been flagged by EcosystemHealthMonitor.
+        """
+        # Build graph for graph-based calculations
         if interactions:
             self.graph_engine.build_graph(interactions)
-            graph_proximity = self.graph_engine.calculate_proximity_score(user1.id, user2.id)
-
-        # Weighted combination
-        overall_score = (
-            semantic_similarity * settings.profile_semantic_weight +
-            skill_complementarity * settings.skill_complementarity_weight +
-            interest_overlap * settings.interest_overlap_weight +
-            behavioral_compatibility * settings.behavioral_compatibility_weight +
-            graph_proximity * settings.graph_proximity_weight
+        
+        # Fetch epsilon_boost flags from MongoDB (for psychological safety boost)
+        epsilon_boost_1 = self._get_epsilon_boost_from_db(user1.id) if user1.id else None
+        epsilon_boost_2 = self._get_epsilon_boost_from_db(user2.id) if user2.id else None
+        
+        # Compute forward direction score (user1 → user2)
+        (semantic_fwd, skill_fwd, interest_fwd, behavioral_fwd, graph_fwd) = \
+            self._compute_unidirectional_factors(user1, user2, interactions)
+        score_forward = self._compute_weighted_score(
+            semantic_fwd, skill_fwd, interest_fwd, behavioral_fwd, graph_fwd,
+            user1.current_stage,
+            epsilon_boost=epsilon_boost_1
         )
-
+        
+        # Compute reverse direction score (user2 → user1)
+        (semantic_rev, skill_rev, interest_rev, behavioral_rev, graph_rev) = \
+            self._compute_unidirectional_factors(user2, user1, interactions)
+        score_reverse = self._compute_weighted_score(
+            semantic_rev, skill_rev, interest_rev, behavioral_rev, graph_rev,
+            user2.current_stage if user2.current_stage else user1.current_stage,
+            epsilon_boost=epsilon_boost_2
+        )
+        
+        # Bilateral average
+        overall_score = (score_forward + score_reverse) / 2.0
+        
+        # Symmetry penalty: if directional scores differ significantly, reduce overall
+        symmetry_diff = abs(score_forward - score_reverse)
+        symmetry_penalty_applied = False
+        if symmetry_diff > 0.20:
+            symmetry_penalty_applied = True
+            # Apply penalty proportional to asymmetry
+            penalty_factor = 1.0 - (symmetry_diff - 0.20) * 0.5  # Additional penalty per 0.1 difference
+            overall_score *= max(0.5, penalty_factor)  # Floor at 50% to avoid extreme penalties
+        
+        # Use forward-direction factors as primary for output
+        # (could be improved to return both directions or average all factors)
+        semantic_similarity = (semantic_fwd + semantic_rev) / 2.0
+        skill_complementarity = (skill_fwd + skill_rev) / 2.0
+        interest_overlap = (interest_fwd + interest_rev) / 2.0
+        behavioral_compatibility = (behavioral_fwd + behavioral_rev) / 2.0
+        graph_proximity = (graph_fwd + graph_rev) / 2.0
+        
         # Generate explanation
         explanation = self._generate_explanation(
             semantic_similarity, skill_complementarity, interest_overlap,
-            behavioral_compatibility, graph_proximity
+            behavioral_compatibility, graph_proximity, symmetry_penalty_applied
         )
-
+        
         factors = {
             "semantic_similarity": semantic_similarity,
             "skill_complementarity": skill_complementarity,
@@ -371,7 +493,7 @@ class HybridRecommendationEngine:
             "behavioral_compatibility": behavioral_compatibility,
             "graph_proximity": graph_proximity
         }
-
+        
         return CompatibilityScore(
             user1_id=user1.id,
             user2_id=user2.id,
@@ -384,6 +506,87 @@ class HybridRecommendationEngine:
             explanation=explanation,
             factors=factors
         )
+
+    def _compute_unidirectional_factors(self, source: UserProfile, target: UserProfile,
+                                       interactions: List[Interaction] = None) -> Tuple[float, float, float, float, float]:
+        """
+        Compute the five compatibility factors from source → target.
+        Returns tuple: (semantic, skill, interest, behavioral, graph)
+        """
+        # Generate embeddings
+        emb_source = self.embedding_engine.generate_profile_embedding(source)
+        emb_target = self.embedding_engine.generate_profile_embedding(target)
+        
+        # Semantic similarity
+        semantic_similarity = cosine_similarity([emb_source], [emb_target])[0][0]
+        semantic_similarity = max(0.0, min(1.0, semantic_similarity))  # Normalize to [0,1]
+        
+        # Skill complementarity
+        skill_complementarity = self._calculate_skill_complementarity(source, target)
+        
+        # Interest overlap
+        interest_overlap = self._calculate_interest_overlap(source, target)
+        
+        # Behavioral compatibility
+        behavioral_compatibility = self._calculate_behavioral_compatibility(source, target)
+        
+        # Graph proximity
+        graph_proximity = 0.0
+        if interactions:
+            graph_proximity = self.graph_engine.calculate_proximity_score(source.id, target.id)
+        
+        return (semantic_similarity, skill_complementarity, interest_overlap,
+                behavioral_compatibility, graph_proximity)
+
+    def _compute_weighted_score(self, semantic: float, skill: float, interest: float,
+                               behavioral: float, graph: float, stage: Optional[int] = None,
+                               epsilon_boost: Optional[float] = None) -> float:
+        """
+        Compute weighted compatibility score using stage-aware weights with epsilon_boost.
+        
+        Formula: S = alpha*semantic + beta*skill + gamma*interest + delta*behavioral + epsilon*graph
+        
+        Args:
+            semantic, skill, interest, behavioral, graph: Factor scores [0, 1]
+            stage: User's current stage (1-5); defaults to Stage 5
+            epsilon_boost: Additional boost to graph weight (0.0-0.10) for psychological safety
+        
+        Returns:
+            Weighted compatibility score [0, 1]
+        """
+        # Get stage-appropriate weights
+        weights = settings.get_stage_weights(stage)
+        
+        # Extract weights
+        alpha = weights.get('semantic', 0.4)
+        beta = weights.get('skills', 0.25)
+        gamma = weights.get('interests', 0.15)
+        delta = weights.get('behavioral', 0.1)
+        epsilon = weights.get('graph', 0.1)
+        
+        # Apply epsilon boost if provided (increases graph weight for safety)
+        if epsilon_boost and epsilon_boost > 0.0:
+            epsilon += epsilon_boost
+            
+            # Re-normalize all weights to sum to 1.0 after boost
+            weight_sum = alpha + beta + gamma + delta + epsilon
+            if weight_sum > 0:
+                alpha /= weight_sum
+                beta /= weight_sum
+                gamma /= weight_sum
+                delta /= weight_sum
+                epsilon /= weight_sum
+        
+        # Compute weighted score
+        weighted_score = (
+            semantic * alpha +
+            skill * beta +
+            interest * gamma +
+            behavioral * delta +
+            graph * epsilon
+        )
+        
+        return max(0.0, min(1.0, weighted_score))
 
     def _calculate_skill_complementarity(self, user1: UserProfile, user2: UserProfile) -> float:
         """Calculate how well skills complement each other"""
@@ -438,7 +641,7 @@ class HybridRecommendationEngine:
         return compatibility / factors if factors > 0 else 0.5
 
     def _generate_explanation(self, semantic: float, skill_comp: float, interest: float,
-                            behavioral: float, graph: float) -> str:
+                            behavioral: float, graph: float, symmetry_penalty_applied: bool = False) -> str:
         """Generate human-readable explanation for compatibility score"""
         explanations = []
 
@@ -466,7 +669,12 @@ class HybridRecommendationEngine:
         if not explanations:
             explanations.append("il y a un potentiel de collaboration à explorer")
 
-        return f"Parce que {', '.join(explanations)}."
+        base_explanation = f"Parce que {', '.join(explanations)}."
+        
+        if symmetry_penalty_applied:
+            base_explanation += " (Note: scoring asymétrie détectée et pénalité appliquée)"
+        
+        return base_explanation
 
     def recommend_mission_participants(self, mission: Mission, candidates: List[UserProfile],
                                     interactions: List[Interaction] = None) -> List[RecommendationResult]:
